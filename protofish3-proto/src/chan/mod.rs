@@ -127,6 +127,7 @@ impl Chan {
         }
         self.outbound = Some(Xfer::new_outbound(mode, config));
         out.stream_frames.push(StreamFrame::XferStart(mode));
+        tracing::trace!(chan_id = ?self.chan_id, ?mode, "start_xfer: outbound created");
         Ok(())
     }
 
@@ -149,7 +150,9 @@ impl Chan {
             ));
         }
         let (seq, data) = sender.produce_chunk(data)?;
-        match xfer.mode {
+        let mode = xfer.mode;
+        let credits_left = sender.credits();
+        match mode {
             XferMode::Rel => {
                 out.stream_frames
                     .push(StreamFrame::XferData(XferData { seq, data }));
@@ -158,6 +161,13 @@ impl Chan {
                 out.datagrams.push((seq, data));
             }
         }
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            ?mode,
+            ?seq,
+            credits_left,
+            "send_xfer_data"
+        );
         Ok(())
     }
 
@@ -178,6 +188,7 @@ impl Chan {
         xfer.state = XferState::Finalizing;
         out.stream_frames
             .push(StreamFrame::XferEnd(XferEnd { final_seq }));
+        tracing::trace!(chan_id = ?self.chan_id, ?final_seq, "end_xfer: state=Finalizing");
         Ok(())
     }
 
@@ -270,10 +281,21 @@ impl Chan {
     ) -> Result<()> {
         let Some(xfer) = self.inbound.as_mut() else {
             // XferStart hasn't been processed yet — buffer for replay.
+            tracing::trace!(
+                chan_id = ?self.chan_id,
+                ?seq,
+                "handle_datagram: buffering pre-XferStart datagram"
+            );
             self.pending_datagrams.push((seq, data));
             return Ok(());
         };
         if !xfer.mode.uses_datagram() {
+            tracing::trace!(
+                chan_id = ?self.chan_id,
+                ?seq,
+                mode = ?xfer.mode,
+                "handle_datagram: dropping (mode does not use datagrams)"
+            );
             return Ok(());
         }
         let receiver = xfer.receiver.as_mut().expect("inbound has receiver");
@@ -285,6 +307,13 @@ impl Chan {
                 data,
             });
         }
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            ?seq,
+            was_new,
+            cp = ?receiver.contiguous_prefix(),
+            "handle_datagram: observed"
+        );
         self.maybe_flush_nack(out);
         self.maybe_finish_fpv(out);
         Ok(())
@@ -389,6 +418,12 @@ impl Chan {
         // Replay datagrams that raced ahead of `XferStart`. For non-datagram
         // modes they're discarded by `handle_datagram`.
         let pending = std::mem::take(&mut self.pending_datagrams);
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            ?mode,
+            pending = pending.len(),
+            "recv_xfer_start: replaying buffered datagrams"
+        );
         for (seq, data) in pending {
             self.handle_datagram(seq, data, out)?;
         }
@@ -429,7 +464,14 @@ impl Chan {
         }
         let receiver = xfer.receiver.as_mut().expect("inbound has receiver");
         receiver.set_expected_final_seq(final_seq);
+        let cp = receiver.contiguous_prefix();
         xfer.state = XferState::Finalizing;
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            ?final_seq,
+            ?cp,
+            "recv_xfer_end: state=Finalizing"
+        );
         self.maybe_flush_nack(out);
         self.maybe_finish_fpv(out);
         Ok(())
@@ -452,6 +494,7 @@ impl Chan {
         xfer.state = XferState::Done;
         out.app_events.push(AppEvent::XferEndAcked { id: self.chan_id });
         self.outbound = None;
+        tracing::trace!(chan_id = ?self.chan_id, "recv_xfer_end_ack: outbound complete");
         Ok(())
     }
 
@@ -474,6 +517,12 @@ impl Chan {
         };
         let sender = xfer.sender.as_mut().expect("outbound has sender");
         sender.grant_credits(credits);
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            granted = credits,
+            total = sender.credits(),
+            "recv_credit_update"
+        );
         out.app_events.push(AppEvent::XferCreditsGranted {
             id: self.chan_id,
             credits,
@@ -518,6 +567,12 @@ impl Chan {
             .into_iter()
             .map(|(seq, data)| RetransEntry { seq, data })
             .collect();
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            requested = missing.len(),
+            served = entries.len(),
+            "recv_nack: sending Retrans"
+        );
         if !entries.is_empty() {
             out.stream_frames
                 .push(StreamFrame::Retrans(Retrans { entries }));
@@ -530,6 +585,7 @@ impl Chan {
             return Ok(());
         };
         let receiver = xfer.receiver.as_mut().expect("inbound has receiver");
+        let n = entries.len();
         for entry in entries {
             let was_new = receiver.observe_seq(entry.seq);
             if was_new {
@@ -540,6 +596,12 @@ impl Chan {
                 });
             }
         }
+        tracing::trace!(
+            chan_id = ?self.chan_id,
+            entries = n,
+            cp = ?receiver.contiguous_prefix(),
+            "recv_retrans"
+        );
         self.maybe_flush_nack(out);
         self.maybe_finish_fpv(out);
         Ok(())
@@ -555,10 +617,20 @@ impl Chan {
         let receiver = xfer.receiver.as_mut().expect("inbound has receiver");
         let missing = receiver.missing_seqs();
         if !missing.is_empty() {
+            tracing::trace!(
+                chan_id = ?self.chan_id,
+                missing = ?missing,
+                "maybe_flush_nack: sending Nack"
+            );
             out.stream_frames
                 .push(StreamFrame::Nack(Nack { missing_seqs: missing }));
         }
         if let Some(cp) = receiver.take_pending_ack() {
+            tracing::trace!(
+                chan_id = ?self.chan_id,
+                ?cp,
+                "maybe_flush_nack: sending Ack"
+            );
             out.stream_frames.push(StreamFrame::Ack(Ack {
                 latest_contiguous_seq: cp,
             }));
@@ -585,6 +657,7 @@ impl Chan {
             out.stream_frames.push(StreamFrame::XferEndAck);
             out.app_events.push(AppEvent::XferEnded { id: self.chan_id });
             self.inbound = None;
+            tracing::trace!(chan_id = ?self.chan_id, "maybe_finish_fpv: XferEndAck + XferEnded");
         }
     }
 

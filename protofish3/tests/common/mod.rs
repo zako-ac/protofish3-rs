@@ -12,17 +12,10 @@ use protofish3::{
 use protofish3_proto::AppEvent;
 
 static CRYPTO_INIT: Once = Once::new();
-static TRACING_INIT: Once = Once::new();
 
 fn install_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    TRACING_INIT.call_once(|| {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_test_writer()
-            .try_init();
     });
 }
 

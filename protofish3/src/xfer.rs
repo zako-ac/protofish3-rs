@@ -50,6 +50,7 @@ impl SendXfer {
                 Err(Error::Proto(protofish3_proto::Error::ProtocolViolation(msg)))
                     if msg.contains("no credits") =>
                 {
+                    tracing::trace!(chan_id = ?self.inner.id, "SendXfer::send: waiting for credits");
                     self.wait_for_credits().await?;
                 }
                 Err(err) => return Err(err),
@@ -61,9 +62,15 @@ impl SendXfer {
         let mut xfer_rx = self.inner.xfer_rx.lock().await;
         loop {
             match xfer_rx.recv().await {
-                Some(XferEvent::CreditsGranted(_)) => return Ok(()),
+                Some(XferEvent::CreditsGranted(n)) => {
+                    tracing::trace!(chan_id = ?self.inner.id, granted = n, "wait_for_credits: resumed");
+                    return Ok(());
+                }
                 Some(_) => continue,
-                None => return Err(Error::ChanClosed(self.inner.id)),
+                None => {
+                    tracing::trace!(chan_id = ?self.inner.id, "wait_for_credits: xfer_rx closed");
+                    return Err(Error::ChanClosed(self.inner.id));
+                }
             }
         }
     }
@@ -78,6 +85,7 @@ impl SendXfer {
             return Ok(());
         }
         self.ended = true;
+        tracing::trace!(chan_id = ?self.inner.id, "SendXfer::end: requesting EndXfer");
         let (tx, rx) = oneshot::channel();
         self.inner
             .handle
@@ -92,9 +100,19 @@ impl SendXfer {
         let mut xfer_rx = self.inner.xfer_rx.lock().await;
         loop {
             match xfer_rx.recv().await {
-                Some(XferEvent::EndAcked) | Some(XferEvent::RecvEnded) => break,
+                Some(XferEvent::EndAcked) => {
+                    tracing::trace!(chan_id = ?self.inner.id, "SendXfer::end: received EndAcked");
+                    break;
+                }
+                Some(XferEvent::RecvEnded) => {
+                    tracing::trace!(chan_id = ?self.inner.id, "SendXfer::end: received RecvEnded (peer aborted)");
+                    break;
+                }
                 Some(_) => continue,
-                None => return Err(Error::ChanClosed(self.inner.id)),
+                None => {
+                    tracing::trace!(chan_id = ?self.inner.id, "SendXfer::end: xfer_rx closed");
+                    return Err(Error::ChanClosed(self.inner.id));
+                }
             }
         }
         self.inner
@@ -322,6 +340,7 @@ async fn dual_fanout_task(
     unrel_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     rel_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
+    tracing::trace!(chan_id = ?inner.id, "dual_fanout_task: started");
     // Ordered buffer: seq → data, drained to rel_tx as the contiguous prefix advances.
     let mut rel_buf: BTreeMap<SequenceNumber, Vec<u8>> = BTreeMap::new();
     // Next sequence number we need to deliver to rel.
@@ -334,6 +353,7 @@ async fn dual_fanout_task(
     loop {
         match xfer_rx.recv().await {
             Some(XferEvent::Data { seq, data }) => {
+                tracing::trace!(chan_id = ?inner.id, ?seq, "dual_fanout: Data");
                 // Grant one credit back to the sender (fire-and-forget).
                 let (credit_tx, _) = oneshot::channel();
                 let _ = inner.handle.try_send(DriverCommand::GrantCredits {
@@ -356,6 +376,7 @@ async fn dual_fanout_task(
                 }
             }
             Some(XferEvent::Ended) | Some(XferEvent::RecvEnded) | None => {
+                tracing::trace!(chan_id = ?inner.id, "dual_fanout: end reached");
                 // Transfer complete: flush all remaining buffered chunks in order.
                 drain_all_ordered(&mut rel_buf, next_seq, &rel_tx);
                 break;

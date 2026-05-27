@@ -322,6 +322,7 @@ impl Driver {
     async fn apply_command(&mut self, cmd: DriverCommand) -> Result<()> {
         match cmd {
             DriverCommand::OpenChan { headers, response } => {
+                tracing::trace!(role = ?self.role, headers_n = headers.len(), "cmd: OpenChan");
                 let was_handshake_open = self.proto.handshake_chan().is_none();
                 match self.proto.open_chan(headers) {
                     Ok(chan_id) => {
@@ -346,6 +347,7 @@ impl Driver {
                 headers,
                 response,
             } => {
+                tracing::trace!(role = ?self.role, ?chan_id, accept, "cmd: AcceptHandshake");
                 let r = self.proto.accept_handshake(chan_id, accept, headers);
                 let _ = response.send(r.map_err(Into::into));
             }
@@ -354,6 +356,7 @@ impl Driver {
                 data,
                 response,
             } => {
+                tracing::trace!(role = ?self.role, ?chan_id, len = data.len(), "cmd: SendMsg");
                 let r = self.proto.send_msg(chan_id, data);
                 let _ = response.send(r.map_err(Into::into));
             }
@@ -362,6 +365,7 @@ impl Driver {
                 mode,
                 response,
             } => {
+                tracing::trace!(role = ?self.role, ?chan_id, ?mode, "cmd: StartXfer");
                 let r = self.proto.start_xfer(chan_id, mode);
                 let _ = response.send(r.map_err(Into::into));
             }
@@ -370,14 +374,17 @@ impl Driver {
                 data,
                 response,
             } => {
+                tracing::trace!(role = ?self.role, ?chan_id, len = data.len(), "cmd: SendXferData");
                 let r = self.proto.send_xfer_data(chan_id, data);
                 let _ = response.send(r.map_err(Into::into));
             }
             DriverCommand::EndXfer { chan_id, response } => {
+                tracing::trace!(role = ?self.role, ?chan_id, "cmd: EndXfer");
                 let r = self.proto.end_xfer(chan_id);
                 let _ = response.send(r.map_err(Into::into));
             }
             DriverCommand::RecvEndXfer { chan_id, response } => {
+                tracing::trace!(role = ?self.role, ?chan_id, "cmd: RecvEndXfer");
                 let r = self.proto.recv_end_xfer(chan_id);
                 let _ = response.send(r.map_err(Into::into));
             }
@@ -386,10 +393,12 @@ impl Driver {
                 credits,
                 response,
             } => {
+                tracing::trace!(role = ?self.role, ?chan_id, credits, "cmd: GrantCredits");
                 let r = self.proto.grant_credits(chan_id, credits);
                 let _ = response.send(r.map_err(Into::into));
             }
             DriverCommand::Close { code } => {
+                tracing::trace!(role = ?self.role, code, "cmd: Close");
                 self.proto.close(code);
             }
         }
@@ -409,6 +418,7 @@ impl Driver {
     async fn execute_transport_cmd(&mut self, cmd: TransportCmd) -> Result<()> {
         match cmd {
             TransportCmd::OpenBiStream { id } => {
+                tracing::trace!(role = ?self.role, ?id, "tcmd: OpenBiStream");
                 let (send, recv) = self.quic.open_bi().await?;
                 let actual = StreamId(u64::from(send.id()));
                 if actual != id {
@@ -421,6 +431,7 @@ impl Driver {
                 spawn_read_pump(id, recv, self.stream_data_tx.clone());
             }
             TransportCmd::WriteStream { id, data, fin } => {
+                tracing::trace!(role = ?self.role, ?id, len = data.len(), fin, "tcmd: WriteStream");
                 if let Some(send) = self.send_streams.get_mut(&id) {
                     send.write_all(&data).await?;
                     if fin {
@@ -432,6 +443,7 @@ impl Driver {
                 }
             }
             TransportCmd::CloseStream { id, code } => {
+                tracing::trace!(role = ?self.role, ?id, code, "tcmd: CloseStream");
                 if let Some(mut send) = self.send_streams.remove(&id) {
                     let varint = quinn::VarInt::from_u64(code)
                         .unwrap_or_else(|_| quinn::VarInt::from_u32(0));
@@ -439,9 +451,11 @@ impl Driver {
                 }
             }
             TransportCmd::WriteDatagram { data } => {
+                tracing::trace!(role = ?self.role, len = data.len(), "tcmd: WriteDatagram");
                 self.quic.send_datagram(Bytes::from(data))?;
             }
             TransportCmd::Close { code } => {
+                tracing::trace!(role = ?self.role, code, "tcmd: Close");
                 let varint = quinn::VarInt::from_u64(code)
                     .unwrap_or_else(|_| quinn::VarInt::from_u32(0));
                 self.quic.close(varint, &[]);
@@ -454,6 +468,7 @@ impl Driver {
     fn dispatch_app_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::ChanOpened { id } => {
+                tracing::trace!(role = ?self.role, ?id, "ev: ChanOpened");
                 let is_handshake = self.proto.handshake_chan() == Some(id);
                 if is_handshake {
                     // Server stashes sinks until HandshakeRequested fires. The
@@ -474,11 +489,13 @@ impl Driver {
                 }
             }
             AppEvent::ChanClosed { id, code } => {
+                tracing::trace!(role = ?self.role, ?id, code, "ev: ChanClosed");
                 self.chans.remove(&id);
                 self.pending_rx.remove(&id);
                 tracing::debug!(?id, code, "chan closed");
             }
             AppEvent::HandshakeRequested { id, headers } => {
+                tracing::trace!(role = ?self.role, ?id, headers_n = headers.len(), "ev: HandshakeRequested");
                 if let Some(tx) = self.server_handshake_tx.take()
                     && let Some(rx) = self.pending_rx.remove(&id)
                 {
@@ -490,6 +507,7 @@ impl Driver {
                 accepted,
                 headers: _,
             } => {
+                tracing::trace!(role = ?self.role, ?id, accepted, "ev: HandshakeCompleted");
                 if self.role == Role::Client
                     && let Some(p) = self.pending_handshake_open.take()
                 {
@@ -505,41 +523,49 @@ impl Driver {
                 }
             }
             AppEvent::MsgReceived { id, data } => {
+                tracing::trace!(role = ?self.role, ?id, len = data.len(), "ev: MsgReceived");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.msg_tx.send(data);
                 }
             }
             AppEvent::XferStarted { id, mode } => {
+                tracing::trace!(role = ?self.role, ?id, ?mode, "ev: XferStarted");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::Started { mode });
                 }
             }
             AppEvent::XferData { id, seq, data } => {
+                tracing::trace!(role = ?self.role, ?id, ?seq, len = data.len(), "ev: XferData");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::Data { seq, data });
                 }
             }
             AppEvent::XferEnded { id } => {
+                tracing::trace!(role = ?self.role, ?id, "ev: XferEnded");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::Ended);
                 }
             }
             AppEvent::XferRecvEnded { id } => {
+                tracing::trace!(role = ?self.role, ?id, "ev: XferRecvEnded");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::RecvEnded);
                 }
             }
             AppEvent::XferEndAcked { id } => {
+                tracing::trace!(role = ?self.role, ?id, "ev: XferEndAcked");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::EndAcked);
                 }
             }
             AppEvent::XferCreditsGranted { id, credits } => {
+                tracing::trace!(role = ?self.role, ?id, credits, "ev: XferCreditsGranted");
                 if let Some(sinks) = self.chans.get(&id) {
                     let _ = sinks.xfer_tx.send(XferEvent::CreditsGranted(credits));
                 }
             }
             AppEvent::ConnectionClosed { code } => {
+                tracing::trace!(role = ?self.role, code, "ev: ConnectionClosed");
                 let _ = self.closed_tx.send(Some(code));
             }
         }

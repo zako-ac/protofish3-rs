@@ -154,6 +154,7 @@ impl ReconnectingClient {
 
     async fn invalidate(&self) {
         let mut state = self.state.lock().await;
+        tracing::trace!(generation = state.generation, "invalidate: clearing cached connection");
         state.connection = None;
         state.handshake_sender = None;
         state.handshake_receiver = None;
@@ -163,6 +164,7 @@ impl ReconnectingClient {
         {
             let state = self.state.lock().await;
             if state.connection.is_some() {
+                tracing::trace!(generation = state.generation, "ensure_connected: cached connection live");
                 return Ok(());
             }
         }
@@ -173,9 +175,11 @@ impl ReconnectingClient {
             if let Some(max) = self.config.max_retries
                 && retries > max
             {
+                tracing::trace!(retries, "ensure_connected: max retries exceeded");
                 return Err(Error::MaxRetriesExceeded);
             }
 
+            tracing::trace!(retries, "ensure_connected: attempting client.connect");
             match self
                 .client
                 .connect(self.server_addr, &self.server_name, self.headers.clone())
@@ -187,6 +191,7 @@ impl ReconnectingClient {
                     state.handshake_sender = Some(sender);
                     state.handshake_receiver = Some(receiver);
                     state.generation += 1;
+                    tracing::trace!(generation = state.generation, "ensure_connected: reconnect succeeded");
                     let _ = self.reconnect_tx.send(state.generation);
                     return Ok(());
                 }

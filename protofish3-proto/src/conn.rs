@@ -123,6 +123,7 @@ impl Conn {
             return;
         }
         self.closed = true;
+        tracing::trace!(role = ?self.role, code, "conn.close");
         self.pending_io.push_back(TransportCmd::Close { code });
         self.events.push_back(AppEvent::ConnectionClosed { code });
     }
@@ -144,6 +145,13 @@ impl Conn {
                 self.stream_to_chan.insert(id, chan_id);
                 self.chans.insert(chan_id, chan);
                 self.events.push_back(AppEvent::ChanOpened { id: chan_id });
+                tracing::trace!(
+                    role = ?self.role,
+                    ?chan_id,
+                    stream_id = ?id,
+                    is_first,
+                    "BiStreamOpened: chan created"
+                );
                 Ok(())
             }
             TransportEvent::StreamReadable { id, data } => {
@@ -167,6 +175,13 @@ impl Conn {
             TransportEvent::StreamWritable { id: _ } => Ok(()),
             TransportEvent::StreamClosed { id, code } => {
                 if let Some(chan_id) = self.stream_to_chan.remove(&id) {
+                    tracing::trace!(
+                        role = ?self.role,
+                        ?chan_id,
+                        stream_id = ?id,
+                        code,
+                        "StreamClosed: chan removed"
+                    );
                     self.chans.remove(&chan_id);
                     self.events
                         .push_back(AppEvent::ChanClosed { id: chan_id, code });
@@ -187,6 +202,7 @@ impl Conn {
                 Ok(())
             }
             TransportEvent::ConnectionClosed { code } => {
+                tracing::trace!(role = ?self.role, code, "TransportEvent::ConnectionClosed");
                 self.chans.clear();
                 self.stream_to_chan.clear();
                 self.events.push_back(AppEvent::ConnectionClosed { code });
