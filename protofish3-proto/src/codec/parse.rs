@@ -130,6 +130,7 @@ pub fn parse_stream_frame(input: &[u8]) -> IResult<&[u8], StreamFrame> {
                 StreamFrame::HandshakeRes(HandshakeRes { accept, headers }),
             ))
         }
+        PacketTag::Ping => Ok((input, StreamFrame::Ping)),
     }
 }
 

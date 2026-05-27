@@ -6,7 +6,7 @@ use crate::codec;
 use crate::config::ProtofishConfig;
 use crate::error::{CLOSE_CODE_NORMAL, Error, Result};
 use crate::event::AppEvent;
-use crate::frame::DatagramPacket;
+use crate::frame::{DatagramPacket, StreamFrame};
 use crate::transport::{TransportCmd, TransportEvent};
 use crate::types::{ChanId, Role, SequenceNumber, StreamId, XferMode};
 
@@ -21,6 +21,7 @@ pub struct Conn {
     pending_io: VecDeque<TransportCmd>,
     events: VecDeque<AppEvent>,
     closed: bool,
+    last_ping_sent: Option<Instant>,
 }
 
 impl Conn {
@@ -40,6 +41,7 @@ impl Conn {
             pending_io: VecDeque::new(),
             events: VecDeque::new(),
             closed: false,
+            last_ping_sent: None,
         }
     }
 
@@ -211,10 +213,37 @@ impl Conn {
         }
     }
 
-    pub fn handle_timeout(&mut self, _now: Instant) -> Result<()> {
-        // timers are not load-bearing in this first pass; callers can rely on
-        // explicit grant_credits / xfer lifecycle calls instead.
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        self.maybe_emit_ping(now);
         Ok(())
+    }
+
+    fn maybe_emit_ping(&mut self, now: Instant) {
+        if self.closed {
+            return;
+        }
+        let Some(interval) = self.config.keepalive_interval else {
+            return;
+        };
+        let Some(chan_id) = self.handshake_chan else {
+            return;
+        };
+        let Some(chan) = self.chans.get(&chan_id) else {
+            return;
+        };
+        let stream_id = chan.stream_id;
+        if let Some(last) = self.last_ping_sent
+            && now.duration_since(last) < interval
+        {
+            return;
+        }
+        let bytes = codec::encode_stream_frame(&StreamFrame::Ping);
+        self.pending_io.push_back(TransportCmd::WriteStream {
+            id: stream_id,
+            data: bytes,
+            fin: false,
+        });
+        self.last_ping_sent = Some(now);
     }
 
     // --- outputs (caller drains) ---

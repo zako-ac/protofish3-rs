@@ -325,7 +325,7 @@ impl Chan {
         config: &ProtofishConfig,
         out: &mut ChanOutbox,
     ) -> Result<()> {
-        if !self.handshake_complete() && !is_handshake_frame(&frame) {
+        if !self.handshake_complete() && !is_pre_handshake_allowed(&frame) {
             return Err(Error::HandshakeNotComplete(self.chan_id));
         }
 
@@ -349,6 +349,9 @@ impl Chan {
             StreamFrame::Ack(a) => self.recv_ack(a.latest_contiguous_seq),
             StreamFrame::Nack(n) => self.recv_nack(n.missing_seqs, out),
             StreamFrame::Retrans(r) => self.recv_retrans(r.entries, out),
+            // The bytes arriving already bumped driver.last_peer_activity; the
+            // frame itself carries no payload and produces no app event.
+            StreamFrame::Ping => Ok(()),
         }
     }
 
@@ -670,10 +673,10 @@ impl Chan {
     }
 }
 
-fn is_handshake_frame(f: &StreamFrame) -> bool {
+fn is_pre_handshake_allowed(f: &StreamFrame) -> bool {
     matches!(
         f,
-        StreamFrame::HandshakeReq(_) | StreamFrame::HandshakeRes(_)
+        StreamFrame::HandshakeReq(_) | StreamFrame::HandshakeRes(_) | StreamFrame::Ping
     )
 }
 

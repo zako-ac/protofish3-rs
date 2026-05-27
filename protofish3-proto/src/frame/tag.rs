@@ -18,6 +18,7 @@ pub enum PacketTag {
     Retrans = 0x0C,
     HandshakeReq = 0x0D,
     HandshakeRes = 0x0E,
+    Ping = 0x0F,
 }
 
 impl PacketTag {
@@ -45,6 +46,7 @@ impl TryFrom<u8> for PacketTag {
             0x0C => Self::Retrans,
             0x0D => Self::HandshakeReq,
             0x0E => Self::HandshakeRes,
+            0x0F => Self::Ping,
             other => return Err(Error::UnknownTag(other)),
         })
     }

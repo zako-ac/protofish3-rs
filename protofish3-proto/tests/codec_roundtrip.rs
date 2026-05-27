@@ -56,6 +56,7 @@ fn stream_frame_strategy() -> impl Strategy<Value = StreamFrame> {
         (any::<bool>(), header_strategy()).prop_map(|(accept, headers)| {
             StreamFrame::HandshakeRes(HandshakeRes { accept, headers })
         }),
+        Just(StreamFrame::Ping),
     ]
 }
 

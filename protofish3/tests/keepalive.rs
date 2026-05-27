@@ -32,6 +32,41 @@ async fn idle_connection_no_keepalive_stays_open() {
     assert!(!closed_within, "idle connection should remain open");
 }
 
+/// With keepalive enabled and both peers alive, an idle connection must NOT
+/// be closed by the driver's passive timeout. Regression test for the bug
+/// where `Conn::handle_timeout` emitted nothing and an idle but healthy
+/// connection self-destructed after `keepalive_timeout`.
+#[tokio::test]
+async fn idle_with_keepalive_enabled_stays_open() {
+    let pf = ProtofishConfig {
+        initial_backpressure_credits: 8,
+        xfer_credit_update_batch_size: Some(2),
+        keepalive_interval: Some(Duration::from_millis(40)),
+        keepalive_timeout: Some(Duration::from_millis(250)),
+        ..ProtofishConfig::default()
+    };
+
+    let pair = common::pair_with(pf, Default::default(), Default::default()).await;
+    let server_conn = pair.server_conn.clone();
+    let _hold = (
+        pair.client_conn,
+        pair.client_sender,
+        pair.client_receiver,
+        pair.server_sender,
+        pair.server_receiver,
+    );
+
+    // Wait well past keepalive_timeout; the application-level PING ticker must
+    // keep last_peer_activity fresh on both sides.
+    let closed_within = tokio::time::timeout(Duration::from_secs(1), server_conn.closed())
+        .await
+        .is_ok();
+    assert!(
+        !closed_within,
+        "idle connection with keepalive enabled should stay open"
+    );
+}
+
 /// Drop the QUIC connection and observe that the driver-level keepalive timer
 /// (or QUIC idle timeout) closes the surviving side within the configured
 /// budget.

@@ -80,7 +80,8 @@ pub fn stream_frame<'a, W: Write + 'a>(frame: &'a StreamFrame) -> impl Serialize
             StreamFrame::XferStart(_)
             | StreamFrame::XferEndAck
             | StreamFrame::XferRecvEnd
-            | StreamFrame::XferCreditRequest => ctx,
+            | StreamFrame::XferCreditRequest
+            | StreamFrame::Ping => ctx,
             StreamFrame::XferEnd(e) => seq_number(e.final_seq)(ctx)?,
             StreamFrame::XferData(d) => {
                 tuple((seq_number(d.seq), bytes_varint(&d.data)))(ctx)?

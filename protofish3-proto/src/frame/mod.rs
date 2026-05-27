@@ -74,6 +74,7 @@ pub enum StreamFrame {
     Retrans(Retrans),
     HandshakeReq(HandshakeReq),
     HandshakeRes(HandshakeRes),
+    Ping,
 }
 
 impl StreamFrame {
@@ -94,6 +95,7 @@ impl StreamFrame {
             StreamFrame::Retrans(_) => PacketTag::Retrans,
             StreamFrame::HandshakeReq(_) => PacketTag::HandshakeReq,
             StreamFrame::HandshakeRes(_) => PacketTag::HandshakeRes,
+            StreamFrame::Ping => PacketTag::Ping,
         }
     }
 }
