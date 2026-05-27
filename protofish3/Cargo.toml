@@ -16,3 +16,4 @@ tracing = "0.1.44"
 
 [dev-dependencies]
 rcgen = "0.14.8"
+tracing-subscriber = "0.3.23"

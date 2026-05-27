@@ -55,16 +55,24 @@ async fn reconnects_after_server_drop() {
     let server = Arc::new(Server::bind(common::server_config(common::test_pf())).unwrap());
     let addr: SocketAddr = server.local_addr().unwrap();
 
-    // Server task: accept first connection, reject the protofish handshake
-    // (forcing the client to disconnect), then accept a second connection
-    // and complete handshake successfully.
+    // Coordinate the close with the test so the initial `client.connect` is
+    // guaranteed to have completed before the server tears its conn down.
+    // Without this, `client.connect` itself can race the close and silently
+    // succeed on a retry — consuming the server's second accept slot before
+    // the test ever asks for a reconnect.
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Server task: accept first connection, wait for the test signal, close
+    // the first connection, then accept a second connection and complete
+    // handshake successfully.
     let server_task = {
         let server = server.clone();
         tokio::spawn(async move {
-            // First attempt: complete handshake, then close.
+            // First attempt: complete handshake, then wait for signal to close.
             let incoming = server.accept().await.unwrap();
             let hs = incoming.accept().await.unwrap();
             let (conn, _s, _r) = hs.accept(HashMap::new()).await.unwrap();
+            let _ = close_rx.await;
             conn.close(7);
             // Second attempt: accept normally.
             let incoming = server.accept().await.unwrap();
@@ -86,6 +94,10 @@ async fn reconnects_after_server_drop() {
         .await
         .expect("initial connect");
     let gen_before = rc.current_generation().await;
+
+    // Now that the initial connect is fully settled on both sides, tell the
+    // server to close its first connection.
+    let _ = close_tx.send(());
 
     // Wait until the cached connection has observed the server's close so the
     // next open_chan is forced through ensure_connected's reconnect path.

@@ -254,6 +254,12 @@ impl Driver {
                         Err(err) => return Err(translate_quic_error(err)),
                     }
                 }
+                err = self.quic.closed() => {
+                    // Peer (or our own quic.close()) terminated the connection.
+                    // accept_bi/read_datagram don't always wake on close when
+                    // there's no in-flight traffic, so watch closed() explicitly.
+                    return Err(translate_quic_error(err));
+                }
                 _ = tick_or_pending(keepalive.as_mut()) => {
                     let now = Instant::now();
                     if let Some(timeout) = self.keepalive_timeout
@@ -448,13 +454,15 @@ impl Driver {
     fn dispatch_app_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::ChanOpened { id } => {
-                if self.role != Role::Server {
-                    return;
-                }
                 let is_handshake = self.proto.handshake_chan() == Some(id);
                 if is_handshake {
-                    // Stash sinks; HandshakeRequested will pass rx to the server API.
-                    if let std::collections::hash_map::Entry::Vacant(e) = self.chans.entry(id) {
+                    // Server stashes sinks until HandshakeRequested fires. The
+                    // client opened the handshake chan itself and already set
+                    // up its sinks in DriverCommand::OpenChan.
+                    if self.role == Role::Server
+                        && let std::collections::hash_map::Entry::Vacant(e) =
+                            self.chans.entry(id)
+                    {
                         let (sinks, rx) = chan_channels();
                         e.insert(sinks);
                         self.pending_rx.insert(id, rx);
