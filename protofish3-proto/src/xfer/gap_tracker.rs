@@ -70,4 +70,20 @@ impl GapTracker {
         }
         missing
     }
+
+    /// Returns every seq in `(contiguous_prefix, upper]` not yet observed.
+    /// Used once the final seq is known so the receiver can NACK tail seqs
+    /// that fall above `highest_seen`.
+    pub fn missing_up_to(&self, upper: SequenceNumber) -> Vec<SequenceNumber> {
+        let mut missing = Vec::new();
+        let mut s = self.contiguous_prefix.0 + 1;
+        while s <= upper.0 {
+            let candidate = SequenceNumber(s);
+            if !self.received_above_prefix.contains(&candidate) {
+                missing.push(candidate);
+            }
+            s += 1;
+        }
+        missing
+    }
 }

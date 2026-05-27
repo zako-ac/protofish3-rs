@@ -30,6 +30,7 @@ pub enum AppEvent {
     },
     XferData {
         id: ChanId,
+        seq: crate::types::SequenceNumber,
         data: Vec<u8>,
     },
     XferEnded {

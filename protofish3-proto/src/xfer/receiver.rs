@@ -42,7 +42,10 @@ impl XferReceiver {
     }
 
     pub fn missing_seqs(&self) -> Vec<SequenceNumber> {
-        self.gap.missing_below_highest()
+        match self.expected_final_seq {
+            Some(final_seq) => self.gap.missing_up_to(final_seq),
+            None => self.gap.missing_below_highest(),
+        }
     }
 
     pub fn set_expected_final_seq(&mut self, seq: SequenceNumber) {

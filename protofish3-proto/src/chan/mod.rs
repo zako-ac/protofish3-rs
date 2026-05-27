@@ -31,6 +31,12 @@ pub struct Chan {
     pub outbound: Option<Xfer>,
     pub inbound: Option<Xfer>,
     read_buffer: Vec<u8>,
+    /// Datagrams that arrived before `XferStart` was processed. The stream
+    /// frame carrying `XferStart` and the datagrams carrying chunks travel on
+    /// independent quinn paths, so a datagram can race ahead of the start
+    /// frame even when the sender wrote start first. Buffer them and replay
+    /// in `recv_xfer_start`.
+    pending_datagrams: Vec<(SequenceNumber, Vec<u8>)>,
 }
 
 impl Chan {
@@ -53,6 +59,7 @@ impl Chan {
             outbound: None,
             inbound: None,
             read_buffer: Vec::new(),
+            pending_datagrams: Vec::new(),
         }
     }
 
@@ -262,6 +269,8 @@ impl Chan {
         out: &mut ChanOutbox,
     ) -> Result<()> {
         let Some(xfer) = self.inbound.as_mut() else {
+            // XferStart hasn't been processed yet — buffer for replay.
+            self.pending_datagrams.push((seq, data));
             return Ok(());
         };
         if !xfer.mode.uses_datagram() {
@@ -272,6 +281,7 @@ impl Chan {
         if was_new {
             out.app_events.push(AppEvent::XferData {
                 id: self.chan_id,
+                seq,
                 data,
             });
         }
@@ -376,6 +386,12 @@ impl Chan {
             id: self.chan_id,
             mode,
         });
+        // Replay datagrams that raced ahead of `XferStart`. For non-datagram
+        // modes they're discarded by `handle_datagram`.
+        let pending = std::mem::take(&mut self.pending_datagrams);
+        for (seq, data) in pending {
+            self.handle_datagram(seq, data, out)?;
+        }
         Ok(())
     }
 
@@ -393,6 +409,7 @@ impl Chan {
         if was_new {
             out.app_events.push(AppEvent::XferData {
                 id: self.chan_id,
+                seq: d.seq,
                 data: d.data,
             });
         }
@@ -518,6 +535,7 @@ impl Chan {
             if was_new {
                 out.app_events.push(AppEvent::XferData {
                     id: self.chan_id,
+                    seq: entry.seq,
                     data: entry.data,
                 });
             }
@@ -547,6 +565,12 @@ impl Chan {
         }
     }
 
+    // Receiver-side close contract: `AppEvent::XferEnded` is emitted only here,
+    // gated on the same `fpv_complete()` check that puts `XferEndAck` on the
+    // wire. "Channel close" for an inbound xfer means we acked the end — i.e.,
+    // we got every packet up to `final_seq`. Do not emit `XferEnded` from
+    // `recv_xfer_end` directly; that frame only sets `expected_final_seq` and
+    // moves to `Finalizing`.
     fn maybe_finish_fpv(&mut self, out: &mut ChanOutbox) {
         let Some(xfer) = self.inbound.as_mut() else {
             return;

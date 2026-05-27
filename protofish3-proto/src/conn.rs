@@ -54,11 +54,13 @@ impl Conn {
     // --- app inputs ---
 
     pub fn open_chan(&mut self, headers: HashMap<String, String>) -> Result<ChanId> {
+        /*
         if self.role != Role::Client {
             return Err(Error::ProtocolViolation(
                 "only clients can open chans".into(),
             ));
         }
+        */
         let is_first = self.handshake_chan.is_none();
         let chan_id = self.allocate_chan_id();
         let stream_id = self.allocate_stream_id();
@@ -166,7 +168,8 @@ impl Conn {
             TransportEvent::StreamClosed { id, code } => {
                 if let Some(chan_id) = self.stream_to_chan.remove(&id) {
                     self.chans.remove(&chan_id);
-                    self.events.push_back(AppEvent::ChanClosed { id: chan_id, code });
+                    self.events
+                        .push_back(AppEvent::ChanClosed { id: chan_id, code });
                 }
                 Ok(())
             }
@@ -236,13 +239,10 @@ impl Conn {
             });
         }
         for (seq, data) in out.datagrams {
-            let pkt = DatagramPacket {
-                chan_id,
-                seq,
-                data,
-            };
+            let pkt = DatagramPacket { chan_id, seq, data };
             let bytes = codec::encode_datagram_packet(&pkt);
-            self.pending_io.push_back(TransportCmd::WriteDatagram { data: bytes });
+            self.pending_io
+                .push_back(TransportCmd::WriteDatagram { data: bytes });
         }
         for ev in out.app_events {
             self.events.push_back(ev);

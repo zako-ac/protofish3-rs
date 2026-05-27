@@ -96,6 +96,56 @@ fn receiver_fpv_blocks_until_contiguous_reaches_final() {
 }
 
 #[test]
+fn receiver_nacks_tail_when_final_seq_known() {
+    let mut r = XferReceiver::new(XferMode::Dual, &cfg());
+    r.observe_seq(SequenceNumber(1));
+    r.observe_seq(SequenceNumber(2));
+    r.set_expected_final_seq(SequenceNumber(5));
+    assert_eq!(
+        r.missing_seqs(),
+        vec![SequenceNumber(3), SequenceNumber(4), SequenceNumber(5)]
+    );
+}
+
+#[test]
+fn receiver_no_tail_nack_before_final_seq() {
+    let mut r = XferReceiver::new(XferMode::Dual, &cfg());
+    r.observe_seq(SequenceNumber(1));
+    r.observe_seq(SequenceNumber(2));
+    assert!(r.missing_seqs().is_empty());
+}
+
+#[test]
+fn receiver_nacks_when_no_datagrams_observed() {
+    let mut r = XferReceiver::new(XferMode::Dual, &cfg());
+    r.set_expected_final_seq(SequenceNumber(3));
+    assert_eq!(
+        r.missing_seqs(),
+        vec![SequenceNumber(1), SequenceNumber(2), SequenceNumber(3)]
+    );
+}
+
+#[test]
+fn gap_tracker_missing_up_to_includes_unobserved_tail() {
+    let mut g = GapTracker::new();
+    g.observe(SequenceNumber(1));
+    g.observe(SequenceNumber(2));
+    assert_eq!(
+        g.missing_up_to(SequenceNumber(5)),
+        vec![SequenceNumber(3), SequenceNumber(4), SequenceNumber(5)]
+    );
+}
+
+#[test]
+fn gap_tracker_missing_up_to_handles_no_observations() {
+    let g = GapTracker::new();
+    assert_eq!(
+        g.missing_up_to(SequenceNumber(3)),
+        vec![SequenceNumber(1), SequenceNumber(2), SequenceNumber(3)]
+    );
+}
+
+#[test]
 fn receiver_batches_credits() {
     let mut r = XferReceiver::new(XferMode::Rel, &cfg());
     r.grant_app_credits(1);
