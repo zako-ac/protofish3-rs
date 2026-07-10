@@ -18,6 +18,7 @@ pub struct Client {
 
 impl Client {
     pub fn bind(cfg: ClientConfig) -> Result<Self> {
+        protofish3_proto::validate_config(&cfg.protofish).map_err(Error::Config)?;
         let endpoint = build_quinn_client(&cfg)?;
         Ok(Self {
             endpoint,

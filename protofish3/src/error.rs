@@ -32,6 +32,9 @@ pub enum Error {
     #[error("endpoint: {0}")]
     Endpoint(String),
 
+    #[error("invalid config: {0}")]
+    Config(String),
+
     #[error("connection closed (code={0})")]
     ConnectionClosed(u64),
 

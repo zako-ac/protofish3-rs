@@ -152,6 +152,21 @@ impl ReconnectingClient {
         }
     }
 
+    /// Force-drops the cached connection (closing it with `code` if present)
+    /// so the next operation reconnects from scratch. Use when the connection
+    /// is suspected to be stale (e.g. requests time out while QUIC still
+    /// considers it live).
+    pub async fn reset(&self, code: u64) {
+        let mut state = self.state.lock().await;
+        if let Some(conn) = state.connection.as_ref() {
+            conn.close(code);
+        }
+        tracing::debug!(generation = state.generation, "reset: dropping cached connection");
+        state.connection = None;
+        state.handshake_sender = None;
+        state.handshake_receiver = None;
+    }
+
     async fn invalidate(&self) {
         let mut state = self.state.lock().await;
         tracing::trace!(generation = state.generation, "invalidate: clearing cached connection");

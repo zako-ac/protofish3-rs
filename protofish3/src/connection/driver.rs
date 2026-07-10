@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use protofish3_proto::error::{CLOSE_CODE_HANDSHAKE_REJECTED, CLOSE_CODE_KEEPALIVE_TIMEOUT};
+use protofish3_proto::error::CLOSE_CODE_HANDSHAKE_REJECTED;
 use protofish3_proto::transport::{TransportCmd, TransportEvent};
 use protofish3_proto::{AppEvent, ChanId, Conn, ProtofishConfig, Role, StreamId};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -86,9 +86,11 @@ struct Driver {
     pending_handshake_open: Option<PendingHandshakeOpen>,
 
     closed_tx: tokio::sync::watch::Sender<Option<u64>>,
-    last_peer_activity: Instant,
+    // Liveness is enforced at the QUIC layer (max_idle_timeout + keep_alive_interval,
+    // wired in `build_transport`). The driver no longer tracks a passive
+    // application-level idle timeout: doing so tore down transport-healthy
+    // connections whenever the peer was QUIC-alive but app-quiet.
     keepalive_interval: Option<Duration>,
-    keepalive_timeout: Option<Duration>,
 }
 
 pub(crate) fn spawn_server(
@@ -109,7 +111,6 @@ pub(crate) fn spawn_server(
     });
 
     let ka_interval = cfg.keepalive_interval;
-    let ka_timeout = cfg.keepalive_timeout;
     let proto = Conn::new(Role::Server, cfg.clone());
 
     let driver = Driver {
@@ -127,9 +128,7 @@ pub(crate) fn spawn_server(
         server_handshake_tx: Some(handshake_tx),
         pending_handshake_open: None,
         closed_tx,
-        last_peer_activity: Instant::now(),
         keepalive_interval: ka_interval,
-        keepalive_timeout: ka_timeout,
     };
     tokio::spawn(driver.run());
 
@@ -158,7 +157,6 @@ pub(crate) fn spawn_client(quic: quinn::Connection, cfg: ProtofishConfig) -> Dri
     });
 
     let ka_interval = cfg.keepalive_interval;
-    let ka_timeout = cfg.keepalive_timeout;
     let proto = Conn::new(Role::Client, cfg.clone());
 
     let driver = Driver {
@@ -176,9 +174,7 @@ pub(crate) fn spawn_client(quic: quinn::Connection, cfg: ProtofishConfig) -> Dri
         server_handshake_tx: None,
         pending_handshake_open: None,
         closed_tx,
-        last_peer_activity: Instant::now(),
         keepalive_interval: ka_interval,
-        keepalive_timeout: ka_timeout,
     };
     tokio::spawn(driver.run());
 
@@ -229,13 +225,11 @@ impl Driver {
                     }
                 }
                 Some(rd) = self.stream_data_rx.recv() => {
-                    self.last_peer_activity = Instant::now();
                     self.handle_stream_read(rd)?;
                 }
                 dg = self.quic.read_datagram() => {
                     match dg {
                         Ok(bytes) => {
-                            self.last_peer_activity = Instant::now();
                             let now = Instant::now();
                             self.proto.handle_transport_event(
                                 now,
@@ -248,7 +242,6 @@ impl Driver {
                 bi = self.quic.accept_bi() => {
                     match bi {
                         Ok((send, recv)) => {
-                            self.last_peer_activity = Instant::now();
                             self.register_inbound_stream(send, recv);
                         }
                         Err(err) => return Err(translate_quic_error(err)),
@@ -261,16 +254,13 @@ impl Driver {
                     return Err(translate_quic_error(err));
                 }
                 _ = tick_or_pending(keepalive.as_mut()) => {
-                    let now = Instant::now();
-                    if let Some(timeout) = self.keepalive_timeout
-                        && now.duration_since(self.last_peer_activity) > timeout
-                    {
-                        tracing::debug!("keepalive timeout: closing");
-                        self.proto.close(CLOSE_CODE_KEEPALIVE_TIMEOUT);
-                        self.flush_proto().await?;
-                        return Err(Error::ConnectionClosed(CLOSE_CODE_KEEPALIVE_TIMEOUT));
-                    }
-                    let _ = self.proto.handle_timeout(now);
+                    // Emit an application-level keepalive ping. We do NOT enforce a
+                    // passive idle timeout here: liveness (including detecting a lost
+                    // peer) is owned by QUIC's max_idle_timeout, which observes the
+                    // transport-level PINGs that this driver never sees. Closing on
+                    // app-level quiet would tear down healthy connections whenever the
+                    // peer is QUIC-alive but sending no application traffic.
+                    let _ = self.proto.handle_timeout(Instant::now());
                 }
             }
             self.flush_proto().await?;
