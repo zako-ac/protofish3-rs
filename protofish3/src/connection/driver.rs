@@ -23,6 +23,23 @@ pub(crate) struct StreamRead {
     pub code: Option<u64>,
 }
 
+/// A write unit forwarded from the driver to a per-stream writer task. Spawning a
+/// dedicated writer task per stream keeps the connection driver free of blocking
+/// QUIC writes: a stream whose peer stops reading (flow-control closed) used to
+/// freeze the *entire* connection's driver (no keepalive, no other channels, no
+/// datagram reads) — the observed "stalled" taphub symptom. With per-stream tasks,
+/// a wedged stream self-resets after `STREAM_WRITE_TIMEOUT` and nothing else blocks.
+pub(crate) struct StreamWriteMsg {
+    pub data: Option<Bytes>, // Some => payload to write
+    pub fin: bool,           // finish (half-close) the stream after any data
+    pub code: Option<u64>,   // Some => reset the stream with this error code
+}
+
+/// Upper bound on a single stream write. If a peer stops reading long enough that
+/// a stream write cannot make progress, the stream is reset so the connection and
+/// every sibling channel keep running (stall-free) instead of wedging forever.
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Shared state visible to API handles. Cheap to clone (Arc).
 pub(crate) struct DriverHandle {
     pub cmd_tx: mpsc::Sender<DriverCommand>,
@@ -71,7 +88,7 @@ struct Driver {
     #[allow(dead_code)]
     cfg: ProtofishConfig,
 
-    send_streams: HashMap<StreamId, quinn::SendStream>,
+    writers: HashMap<StreamId, mpsc::UnboundedSender<StreamWriteMsg>>,
     chans: HashMap<ChanId, ChanSinks>,
     /// rx halves stashed until the handshake completes (client first chan)
     /// or until the server-side handshake request is consumed.
@@ -118,7 +135,7 @@ pub(crate) fn spawn_server(
         quic,
         role: Role::Server,
         cfg,
-        send_streams: HashMap::new(),
+        writers: HashMap::new(),
         chans: HashMap::new(),
         pending_rx: HashMap::new(),
         cmd_rx,
@@ -164,7 +181,7 @@ pub(crate) fn spawn_client(quic: quinn::Connection, cfg: ProtofishConfig) -> Dri
         quic,
         role: Role::Client,
         cfg,
-        send_streams: HashMap::new(),
+        writers: HashMap::new(),
         chans: HashMap::new(),
         pending_rx: HashMap::new(),
         cmd_rx,
@@ -290,15 +307,21 @@ impl Driver {
                         code: rd.code.unwrap_or(0),
                     },
                 )?;
-                self.send_streams.remove(&rd.stream_id);
+                self.writers.remove(&rd.stream_id);
             }
         }
         Ok(())
     }
 
+    fn insert_writer(&mut self, id: StreamId, send: quinn::SendStream) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        spawn_write_pump(id, send, rx);
+        self.writers.insert(id, tx);
+    }
+
     fn register_inbound_stream(&mut self, send: quinn::SendStream, recv: quinn::RecvStream) {
         let id = StreamId(u64::from(send.id()));
-        self.send_streams.insert(id, send);
+        self.insert_writer(id, send);
         spawn_read_pump(id, recv, self.stream_data_tx.clone());
         let now = Instant::now();
         if let Err(err) = self
@@ -417,32 +440,33 @@ impl Driver {
                         got: actual,
                     });
                 }
-                self.send_streams.insert(id, send);
+                self.insert_writer(id, send);
                 spawn_read_pump(id, recv, self.stream_data_tx.clone());
             }
             TransportCmd::WriteStream { id, data, fin } => {
                 tracing::trace!(role = ?self.role, ?id, len = data.len(), fin, "tcmd: WriteStream");
-                if let Some(send) = self.send_streams.get_mut(&id) {
-                    send.write_all(&data).await?;
-                    if fin {
-                        let _ = send.finish();
-                        self.send_streams.remove(&id);
-                    }
+                if let Some(tx) = self.writers.get(&id) {
+                    // Unbounded: the driver never blocks here even if the peer is
+                    // slow. A wedged peer is handled by the writer task's own
+                    // STREAM_WRITE_TIMEOUT reset, not by stalling the driver.
+                    let _ = tx.send(StreamWriteMsg { data: Some(data.into()), fin, code: None });
                 } else {
                     tracing::warn!(?id, "WriteStream on unknown stream");
                 }
             }
             TransportCmd::CloseStream { id, code } => {
                 tracing::trace!(role = ?self.role, ?id, code, "tcmd: CloseStream");
-                if let Some(mut send) = self.send_streams.remove(&id) {
-                    let varint = quinn::VarInt::from_u64(code)
-                        .unwrap_or_else(|_| quinn::VarInt::from_u32(0));
-                    let _ = send.reset(varint);
+                if let Some(tx) = self.writers.remove(&id) {
+                    let _ = tx.send(StreamWriteMsg { data: None, fin: false, code: Some(code) });
                 }
             }
             TransportCmd::WriteDatagram { data } => {
                 tracing::trace!(role = ?self.role, len = data.len(), "tcmd: WriteDatagram");
-                self.quic.send_datagram(Bytes::from(data))?;
+                if let Err(e) = self.quic.send_datagram(Bytes::from(data)) {
+                    // A full/unsupported datagram path must never terminate the
+                    // connection driver: drop the datagram and keep running.
+                    tracing::warn!(role = ?self.role, ?e, "send_datagram failed; dropping datagram");
+                }
             }
             TransportCmd::Close { code } => {
                 tracing::trace!(role = ?self.role, code, "tcmd: Close");
@@ -560,6 +584,46 @@ impl Driver {
             }
         }
     }
+}
+
+fn spawn_write_pump(
+    id: StreamId,
+    mut send: quinn::SendStream,
+    mut rx: mpsc::UnboundedReceiver<StreamWriteMsg>,
+) {
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let Some(code) = msg.code {
+                let varint = quinn::VarInt::from_u64(code)
+                    .unwrap_or_else(|_| quinn::VarInt::from_u32(0));
+                let _ = send.reset(varint);
+                return;
+            }
+            if let Some(data) = msg.data {
+                // Stall-free write: bound it so a peer that stops reading cannot
+                // pin this stream (or anything else) forever.
+                match tokio::time::timeout(STREAM_WRITE_TIMEOUT, send.write_all(&data)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(?id, ?e, "stream write error; resetting stream");
+                        let _ = send.reset(quinn::VarInt::from_u32(0));
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        tracing::warn!(?id, "stream write timed out; resetting stalled stream");
+                        let _ = send.reset(quinn::VarInt::from_u32(0));
+                        return;
+                    }
+                }
+            }
+            if msg.fin {
+                let _ = send.finish();
+                return;
+            }
+        }
+        // Writer channel dropped without an explicit fin: half-close the stream.
+        let _ = send.finish();
+    });
 }
 
 fn spawn_read_pump(

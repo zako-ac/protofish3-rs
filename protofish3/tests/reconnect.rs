@@ -39,6 +39,7 @@ async fn max_retries_exceeded_when_server_absent() {
         max_backoff: Duration::from_millis(40),
         backoff_multiplier: 1.5,
         max_retries: Some(2),
+        pool_size: 1,
     };
     let result = ReconnectingClient::connect(client, addr, "localhost", HashMap::new(), cfg).await;
     match result {
@@ -89,6 +90,7 @@ async fn reconnects_after_server_drop() {
         max_backoff: Duration::from_millis(60),
         backoff_multiplier: 1.5,
         max_retries: Some(5),
+        pool_size: 1,
     };
     let rc = ReconnectingClient::connect(client, addr, "localhost", HashMap::new(), cfg)
         .await
